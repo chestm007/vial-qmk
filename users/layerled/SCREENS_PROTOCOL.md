@@ -27,11 +27,11 @@ only kept across power cycles after `0x23`.
 | `0x20` | — | capabilities, below |
 | `0x21` | bytes 3–4: settings offset LE; byte 5: count (max 26) | byte 1: count; bytes 2…: settings bytes |
 | `0x22` | bytes 3–4: settings offset LE; byte 5: count (max 26); bytes 6…: settings bytes | status |
-| `0x23` | — | save the settings to EEPROM on both halves |
+| `0x23` | — | save the settings to EEPROM on both halves, and each half's image to its flash |
 | `0x24` | — | reset the settings to defaults; follow with `0x23` to persist |
 | `0x25` | byte 3: half; bytes 4–11: x, y, width, height, each u16 LE | start an image on that half |
 | `0x26` | byte 3: half; bytes 4–5: pixel offset LE; byte 6: pixel count (1–12); bytes 7…: pixels | status |
-| `0x27` | byte 3: half | remove the image and show the widgets again |
+| `0x27` | byte 3: half | remove the image, and any saved image, and show the widgets again |
 | `0x28` | — | read-only diagnostics, below |
 
 Halves are `0` left and `1` right, whichever half has USB.
@@ -131,5 +131,14 @@ last chunk after a lost reply is acknowledged without writing it twice; any
 other offset is rejected. The window must fit the half's orientation, including
 a rotation set just before.
 
-The image stays until `0x27`, a rotation change, or power-off. Images are not
-saved.
+The image stays until `0x27` or a rotation change.
+
+`0x23` also saves the image each half is showing to that half's flash, just
+below the EEPROM area, and the half shows it at power-on instead of the
+widgets if its rotation is unchanged. Saving while a half shows widgets
+removes that half's saved image, as does `0x27`. The image occupies one
+aligned 64 KiB flash block, written in the background after Save. Erasing it
+pauses the keyboard once for roughly 150 ms, felt on both halves because the
+split link stalls too. Changing the image before the save completes abandons
+it, and the previously saved image is removed rather than kept. Saved images
+survive firmware updates.

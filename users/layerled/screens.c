@@ -20,6 +20,9 @@
 #include "painter/generic/qp_surface_internal.h"
 #include "qp_comms.h"
 #include "qp_st77xx_opcodes.h"
+#include "hardware/flash.h"
+#include "hardware/sync.h"
+#include "wear_leveling_rp2040_flash_config.h"
 
 /* Defined by the Mechboards display code. */
 const char *rgb_matrix_get_mode_name(uint8_t mode);
@@ -119,6 +122,10 @@ static uint16_t         chart_cursor;
 static bool             splash_active;
 static uint32_t         splash_start;
 static bool             image_active;
+/* Bumped whenever the shown image changes, so a save in progress notices. */
+static uint32_t         image_generation;
+
+static bool saved_image_show(void);
 
 /* Master side of the settings sync.  Save sends a snapshot for the other
  * half to store; edits made while it is in flight only reach the live
@@ -137,6 +144,11 @@ static bool               transport_was_connected;
 static screens_settings_t staging;
 static volatile bool      staging_ready;
 static volatile bool      staging_commit;
+/* Queue position when a Save arrived: packets before it belong to the
+ * image being saved. */
+static volatile uint8_t   staging_mark;
+static bool               image_save_pending;
+static uint8_t            image_save_mark;
 static uint8_t            queue[SYNC_QUEUE_LENGTH][RPC_M2S_BUFFER_SIZE];
 static volatile uint8_t   queue_head;
 static volatile uint8_t   queue_tail;
@@ -555,6 +567,7 @@ static void select_surface(uint8_t rotation) {
     full_flush   = true;
     layout_dirty = true;
     image_active = false;
+    image_generation++;
 }
 
 /* Rewrites only the panel's memory access order: qp_init() would reset the
@@ -611,7 +624,11 @@ static uint32_t display_tick(uint32_t trigger_time, void *cb_arg) {
             return TICK_MS;
         }
         splash_active = false;
-        layout_dirty  = true;
+        if (saved_image_show()) {
+            flush();
+            return TICK_MS;
+        }
+        layout_dirty = true;
     }
 
     hsv_t next = current_accent();
@@ -654,7 +671,7 @@ bool display_init_user(void) {
         splash_active = true;
         splash_start  = timer_read32();
         draw_splash();
-    } else {
+    } else if (!saved_image_show()) {
         redraw();
     }
     flush();
@@ -716,6 +733,7 @@ static uint8_t image_begin(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     fill(0, 0, width - 1, height - 1, BLACK);
     qp_viewport(target, x, y, x + w - 1, y + h - 1);
     image_active = true;
+    image_generation++;
     stream_begin(&local_stream, w, h);
     return STATUS_OK;
 }
@@ -729,13 +747,179 @@ static uint8_t image_data(uint16_t offset, uint8_t count, const uint8_t *bytes) 
     uint16_t pixels[SCREENS_IMAGE_PIXELS_PER_PACKET];
     memcpy(pixels, bytes, count * sizeof(uint16_t));
     qp_pixdata(target, pixels, count);
+    image_generation++;
     stream_accept(&local_stream, offset, count);
     return STATUS_OK;
 }
 
+//----------------------------------------------------------
+// Saved images
+
+/* Each half keeps the image it showed at the last Save in its own flash,
+ * just below the wear-levelling EEPROM: a header page, then the whole
+ * screen's pixels as held in the surface buffer.  The header is written
+ * last, so an interrupted save leaves nothing valid behind. */
+#define SAVED_IMAGE_MAGIC 0x4c4c4931UL /* "LLI1" */
+#define SAVED_IMAGE_PIXELS (PANEL_WIDTH * PANEL_HEIGHT)
+#define SAVED_IMAGE_BYTES (SAVED_IMAGE_PIXELS * 2)
+#define SAVED_IMAGE_PAGES ((SAVED_IMAGE_BYTES + FLASH_PAGE_SIZE - 1) / FLASH_PAGE_SIZE)
+/* One aligned 64 KiB block, so a save erases it with a single block erase:
+ * one stall of roughly 150 ms with interrupts off, instead of sixteen
+ * 45 ms sector erases.  Either way the split link misses transactions while
+ * the flash is busy, so the pause is felt on both halves. */
+#define SAVED_IMAGE_BLOCK_SIZE (64 * 1024)
+#define SAVED_IMAGE_OFFSET ((((WEAR_LEVELING_RP2040_FLASH_BASE) - SAVED_IMAGE_BLOCK_SIZE) / SAVED_IMAGE_BLOCK_SIZE) * SAVED_IMAGE_BLOCK_SIZE)
+#define SAVED_IMAGE_PAGES_PER_STEP 8
+
+_Static_assert(FLASH_PAGE_SIZE + SAVED_IMAGE_BYTES <= SAVED_IMAGE_BLOCK_SIZE, "Saved image does not fit its flash block");
+_Static_assert(SAVED_IMAGE_OFFSET + SAVED_IMAGE_BLOCK_SIZE <= (WEAR_LEVELING_RP2040_FLASH_BASE), "Saved image overlaps the EEPROM area");
+_Static_assert(SAVED_IMAGE_OFFSET >= 0x100000, "Saved image region must lie well clear of the firmware");
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint8_t  rotation;
+    uint8_t  reserved[3];
+    uint32_t checksum;
+} saved_image_header_t;
+
+enum { JOB_IDLE, JOB_ERASE, JOB_PROGRAM, JOB_HEADER };
+
+static struct {
+    uint8_t              state;
+    bool                 store; /* false: only invalidate the saved image */
+    bool                 header_erased;
+    uint16_t             page;
+    uint32_t             generation;
+    saved_image_header_t header;
+} job;
+
+extern const uint8_t __flash_binary_end;
+
+static bool saved_region_usable(void) {
+    return (uintptr_t)&__flash_binary_end <= XIP_BASE + SAVED_IMAGE_OFFSET;
+}
+
+static const uint8_t *saved_image_flash(void) {
+    return (const uint8_t *)(XIP_BASE + SAVED_IMAGE_OFFSET);
+}
+
+static const uint8_t *surface_pixels(void) {
+    return ((surface_painter_device_t *)surface)->buffer;
+}
+
+static uint32_t pixels_checksum(const uint8_t *bytes) {
+    uint32_t result = 2166136261UL;
+    for (size_t i = 0; i < SAVED_IMAGE_BYTES; ++i) {
+        result ^= bytes[i];
+        result *= 16777619UL;
+    }
+    return result;
+}
+
+static bool saved_image_valid(void) {
+    const saved_image_header_t *header = (const saved_image_header_t *)saved_image_flash();
+    return saved_region_usable() && job.state == JOB_IDLE && header->magic == SAVED_IMAGE_MAGIC;
+}
+
+/* Shows the saved image if it was taken in the current orientation. */
+static bool saved_image_show(void) {
+    if (!saved_image_valid()) return false;
+    const saved_image_header_t *header = (const saved_image_header_t *)saved_image_flash();
+    const uint8_t              *pixels = saved_image_flash() + FLASH_PAGE_SIZE;
+    if (header->rotation != applied_rotation || pixels_checksum(pixels) != header->checksum) return false;
+    qp_viewport(target, 0, 0, width - 1, height - 1);
+    qp_pixdata(target, pixels, SAVED_IMAGE_PIXELS);
+    splash_active = false;
+    image_active  = true;
+    image_generation++;
+    stream_begin(&local_stream, 0, 0);
+    return true;
+}
+
+static void job_start(bool store) {
+    job.state         = JOB_ERASE;
+    job.store         = store;
+    job.header_erased = false;
+    job.page          = 0;
+    job.generation    = image_generation;
+}
+
+/* Called on Save: keep the image being shown, or drop the saved one. */
+static void saved_image_store(void) {
+    if (!saved_region_usable() || !display_ready) return;
+    if (!image_active) {
+        if (saved_image_valid() || job.state != JOB_IDLE) job_start(false);
+        return;
+    }
+    job_start(true);
+    job.header = (saved_image_header_t){.magic = SAVED_IMAGE_MAGIC, .rotation = applied_rotation, .checksum = pixels_checksum(surface_pixels())};
+}
+
+static void saved_image_forget(void) {
+    if (saved_region_usable() && (saved_image_valid() || job.state != JOB_IDLE)) job_start(false);
+}
+
+static void program_page(uint32_t offset, const uint8_t *page) {
+    uint32_t interrupts = save_and_disable_interrupts();
+    flash_range_program(SAVED_IMAGE_OFFSET + offset, page, FLASH_PAGE_SIZE);
+    restore_interrupts(interrupts);
+}
+
+/* Advances a pending save a little per main-loop pass. */
+static void saved_image_step(void) {
+    static uint8_t page[FLASH_PAGE_SIZE];
+    if (job.state == JOB_IDLE) return;
+    if (job.store && job.generation != image_generation) {
+        /* The image changed mid-save.  Once the header is erased nothing
+         * stale remains; before that, the old image must still be dropped,
+         * since Save asked to replace it. */
+        if (job.header_erased) {
+            job.state = JOB_IDLE;
+            return;
+        }
+        job.store = false;
+    }
+    switch (job.state) {
+        case JOB_ERASE: {
+            uint32_t interrupts = save_and_disable_interrupts();
+            if (job.store) {
+                flash_range_erase(SAVED_IMAGE_OFFSET, SAVED_IMAGE_BLOCK_SIZE);
+            } else {
+                /* Erasing the header page's sector invalidates the image. */
+                flash_range_erase(SAVED_IMAGE_OFFSET, FLASH_SECTOR_SIZE);
+            }
+            restore_interrupts(interrupts);
+            job.header_erased = true;
+            job.state         = job.store ? JOB_PROGRAM : JOB_IDLE;
+            break;
+        }
+        case JOB_PROGRAM:
+            for (uint8_t i = 0; i < SAVED_IMAGE_PAGES_PER_STEP && job.page < SAVED_IMAGE_PAGES; ++i, ++job.page) {
+                uint32_t       offset = (uint32_t)job.page * FLASH_PAGE_SIZE;
+                const uint8_t *source = surface_pixels() + offset;
+                if (offset + FLASH_PAGE_SIZE > SAVED_IMAGE_BYTES) {
+                    memset(page, 0xff, sizeof(page));
+                    memcpy(page, source, SAVED_IMAGE_BYTES - offset);
+                    source = page;
+                }
+                program_page(FLASH_PAGE_SIZE + offset, source);
+            }
+            if (job.page == SAVED_IMAGE_PAGES) job.state = JOB_HEADER;
+            break;
+        case JOB_HEADER:
+            memset(page, 0xff, sizeof(page));
+            memcpy(page, &job.header, sizeof(job.header));
+            program_page(0, page);
+            job.state = JOB_IDLE;
+            break;
+    }
+}
+
 static void image_clear(void) {
+    saved_image_forget();
     if (!image_active) return;
     image_active = false;
+    image_generation++;
     layout_dirty = true;
 }
 
@@ -761,6 +945,7 @@ static void sync_callback(uint8_t m2s_size, const void *m2s_buffer, uint8_t s2m_
                 memcpy((uint8_t *)&staging + offset, &message[5], length);
                 if (flags & SYNC_FLAG_LAST) {
                     staging_commit = flags & SYNC_FLAG_COMMIT;
+                    staging_mark   = queue_head;
                     BARRIER();
                     staging_ready = true;
                 }
@@ -831,18 +1016,34 @@ static void sync_callback(uint8_t m2s_size, const void *m2s_buffer, uint8_t s2m_
 }
 
 /* Applies a settings block received by the transport thread. */
+static void save_image_if_due(void) {
+    if (image_save_pending && queue_tail == image_save_mark) {
+        image_save_pending = false;
+        saved_image_store();
+    }
+}
+
 static void apply_staging(void) {
     if (!staging_ready) return;
     BARRIER();
-    settings    = staging;
-    bool commit = staging_commit;
+    settings     = staging;
+    bool    commit = staging_commit;
+    uint8_t mark   = staging_mark;
     BARRIER();
-    staging_ready = false;
+    staging_ready = false; /* the transport thread may now reuse staging */
     settings_changed();
-    if (commit) settings_store();
+    if (commit) {
+        settings_store();
+        /* Saved once the image packets that arrived before this Save have
+         * been drawn, which may be now. */
+        image_save_pending = true;
+        image_save_mark    = mark;
+        save_image_if_due();
+    }
 }
 
 static void drain_queue(void) {
+    save_image_if_due();
     while (queue_tail != queue_head) {
         BARRIER();
         const uint8_t *message = queue[queue_tail];
@@ -862,6 +1063,7 @@ static void drain_queue(void) {
         }
         BARRIER();
         queue_tail = (queue_tail + 1) % SYNC_QUEUE_LENGTH;
+        save_image_if_due();
     }
 }
 
@@ -924,6 +1126,7 @@ void screens_post_init(void) {
 }
 
 void screens_task(void) {
+    saved_image_step();
     if (!is_keyboard_master()) {
         apply_staging();
         drain_queue();
@@ -1007,6 +1210,7 @@ void screens_vial_command(uint8_t *data, uint8_t length) {
         }
         case OP_SAVE:
             settings_store();
+            saved_image_store();
             saved          = settings;
             commit_pending = true;
             commit_offset  = 0;
