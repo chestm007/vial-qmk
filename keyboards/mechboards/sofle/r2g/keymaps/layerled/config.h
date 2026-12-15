@@ -14,3 +14,8 @@
 /* 60 of the 80 LEDs sit under a switch; the 20 underglow LEDs keep the
  * normal RGB effect. */
 #define LAYER_LIGHTING_KEY_COUNT 60
+
+/* keyboard.json's max_brightness (128) is already defined by the generated
+ * info_config.h; cap at the level chosen in Vial instead. */
+#undef RGB_MATRIX_MAXIMUM_BRIGHTNESS
+#define RGB_MATRIX_MAXIMUM_BRIGHTNESS 30

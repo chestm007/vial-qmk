@@ -270,9 +270,11 @@ bool layer_lighting_rgb_indicators(void) {
         uint8_t led = slot_led[slot];
         if (led < first || led >= last) continue;
         rgb_t color = profile.palette[active_selector(slot, state_for_slot(slot)) - 1];
-        rgb_matrix_set_color(led, ((uint16_t)color.r * value) / RGB_MATRIX_MAXIMUM_BRIGHTNESS,
-                             ((uint16_t)color.g * value) / RGB_MATRIX_MAXIMUM_BRIGHTNESS,
-                             ((uint16_t)color.b * value) / RGB_MATRIX_MAXIMUM_BRIGHTNESS);
+        /* Scale against full scale, as the RGB matrix effects do, so keys
+         * and any non-key LEDs look equally bright at the same setting. */
+        rgb_matrix_set_color(led, ((uint16_t)color.r * value) / UINT8_MAX,
+                             ((uint16_t)color.g * value) / UINT8_MAX,
+                             ((uint16_t)color.b * value) / UINT8_MAX);
     }
     return true;
 }
