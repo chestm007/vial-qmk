@@ -246,9 +246,9 @@ void layer_lighting_task(void) {
             memcpy(&packet[17], &layer_state, sizeof(layer_state));
             if (transaction_rpc_send(LAYER_LIGHTING_SYNC, sizeof(packet), packet)) runtime_dirty = false;
         } else if (profile_sync_offset < LAYER_LIGHTING_PROFILE_BYTES && transport_connected) {
-            uint8_t packet[4 + LAYER_LIGHTING_SYNC_CHUNK];
-            uint8_t length = LAYER_LIGHTING_PROFILE_BYTES - profile_sync_offset;
-            if (length > LAYER_LIGHTING_SYNC_CHUNK) length = LAYER_LIGHTING_SYNC_CHUNK;
+            uint8_t  packet[4 + LAYER_LIGHTING_SYNC_CHUNK];
+            uint16_t bytes_left = LAYER_LIGHTING_PROFILE_BYTES - profile_sync_offset;
+            uint8_t  length     = bytes_left > LAYER_LIGHTING_SYNC_CHUNK ? LAYER_LIGHTING_SYNC_CHUNK : bytes_left;
             packet[0] = LAYER_LIGHTING_SYNC_PROFILE;
             packet[1] = profile_sync_offset & 0xff;
             packet[2] = profile_sync_offset >> 8;
