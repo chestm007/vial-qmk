@@ -30,6 +30,8 @@ enum layer_lighting_state {
 
 void layer_lighting_init(void);
 void layer_lighting_task(void);
+/* Runs on both halves; stores a profile committed from the other half. */
+void layer_lighting_housekeeping(void);
 void layer_lighting_key_event(uint8_t row, uint8_t col, bool pressed);
 void layer_lighting_layer_changed(void);
 bool layer_lighting_rgb_indicators(void);

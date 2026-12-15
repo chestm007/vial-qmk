@@ -17,7 +17,7 @@ require the usual Vial unlock procedure.
 | 4 | bytes 3–4: selector-byte offset LE; byte 5: count; bytes 6…: packed bytes | status |
 | 5 | — | enabled flag and held delay in milliseconds LE |
 | 6 | byte 4: enabled flag; bytes 5–6: held delay LE (50–5000 ms) | status |
-| 7 | — | commit the in-RAM profile to EEPROM |
+| 7 | — | commit the in-RAM profile to EEPROM on both halves |
 | 8 | — | reset the in-RAM profile to defaults; follow with op 7 to persist |
 | 9 | — | read-only runtime diagnostics: effective layer, local/remote layer state, pressed and held masks |
 | 10 | byte 3: key slot; byte 4: state | read-only effective selector and active layer for that physical key/state |

@@ -17,6 +17,7 @@
 #define LAYER_LIGHTING_PROFILE_BYTES (sizeof(layer_lighting_profile_t))
 #define LAYER_LIGHTING_SYNC_PROFILE 0
 #define LAYER_LIGHTING_SYNC_RUNTIME 1
+#define LAYER_LIGHTING_SYNC_COMMIT 2
 /* QMK split RPC buffers are 32 bytes; four are used by our packet header. */
 #define LAYER_LIGHTING_SYNC_CHUNK 28
 #define LAYER_LIGHTING_KEY_MASK (LAYER_LIGHTING_KEY_COUNT >= 64 ? UINT64_MAX : (((uint64_t)1 << LAYER_LIGHTING_KEY_COUNT) - 1))
@@ -51,6 +52,18 @@ static uint32_t                 pressed_at[LAYER_LIGHTING_KEY_COUNT];
 static bool                     runtime_dirty;
 static bool                     transport_was_connected;
 static uint16_t                 profile_sync_offset;
+
+/* Save sends this snapshot for the other half to store as well; edits made
+ * while it is in flight are resent afterwards. */
+static layer_lighting_profile_t saved_profile;
+static bool                     commit_pending;
+static uint16_t                 commit_offset;
+
+/* Other half: the profile as of the last commit, copied by the transport
+ * thread and written to EEPROM by the main loop. */
+#define BARRIER() __asm__ volatile("" ::: "memory")
+static layer_lighting_profile_t commit_copy;
+static volatile bool            commit_requested;
 
 static uint32_t profile_checksum(const layer_lighting_profile_t *value) {
     const uint8_t *bytes = (const uint8_t *)value;
@@ -165,10 +178,22 @@ static uint8_t state_for_slot(uint8_t slot) {
 }
 
 static void sync_callback(uint8_t m2s_size, const void *m2s_buffer, uint8_t s2m_size, void *s2m_buffer) {
-    (void)s2m_size;
-    (void)s2m_buffer;
     const uint8_t *message = m2s_buffer;
     if (m2s_size < 1) return;
+
+    if (message[0] == LAYER_LIGHTING_SYNC_COMMIT) {
+        /* Status 0 once the profile streamed just before this is queued for
+         * storing; 1 while the previous commit is still being written. */
+        uint8_t status = 1;
+        if (!commit_requested) {
+            memcpy(&commit_copy, &profile, sizeof(commit_copy));
+            BARRIER();
+            commit_requested = true;
+            status           = 0;
+        }
+        if (s2m_size >= 1) ((uint8_t *)s2m_buffer)[0] = status;
+        return;
+    }
 
     if (message[0] == LAYER_LIGHTING_SYNC_PROFILE) {
         if (m2s_size < 4) return;
@@ -222,6 +247,7 @@ void layer_lighting_task(void) {
             /* A freshly connected slave has its own EEPROM image; hydrate it
              * from the USB/master half before relying on local rendering. */
             profile_sync_offset = 0;
+            commit_offset = 0;
             runtime_dirty = true;
         }
         transport_was_connected = transport_connected;
@@ -245,6 +271,26 @@ void layer_lighting_task(void) {
             memcpy(&packet[9], &held_mask, sizeof(held_mask));
             memcpy(&packet[17], &layer_state, sizeof(layer_state));
             if (transaction_rpc_send(LAYER_LIGHTING_SYNC, sizeof(packet), packet)) runtime_dirty = false;
+        } else if (commit_pending && transport_connected) {
+            if (commit_offset < LAYER_LIGHTING_PROFILE_BYTES) {
+                uint8_t  packet[4 + LAYER_LIGHTING_SYNC_CHUNK];
+                uint16_t bytes_left = LAYER_LIGHTING_PROFILE_BYTES - commit_offset;
+                uint8_t  length     = bytes_left > LAYER_LIGHTING_SYNC_CHUNK ? LAYER_LIGHTING_SYNC_CHUNK : bytes_left;
+                packet[0] = LAYER_LIGHTING_SYNC_PROFILE;
+                packet[1] = commit_offset & 0xff;
+                packet[2] = commit_offset >> 8;
+                packet[3] = length;
+                memcpy(&packet[4], (const uint8_t *)&saved_profile + commit_offset, length);
+                if (transaction_rpc_send(LAYER_LIGHTING_SYNC, length + 4, packet)) commit_offset += length;
+            } else {
+                uint8_t packet[1] = {LAYER_LIGHTING_SYNC_COMMIT};
+                uint8_t status    = 1;
+                if (transaction_rpc_exec(LAYER_LIGHTING_SYNC, sizeof(packet), packet, sizeof(status), &status) && status == 0) {
+                    commit_pending = false;
+                    /* The snapshot overwrote the other half's live profile. */
+                    if (memcmp(&saved_profile, &profile, sizeof(profile)) != 0) profile_sync_offset = 0;
+                }
+            }
         } else if (profile_sync_offset < LAYER_LIGHTING_PROFILE_BYTES && transport_connected) {
             uint8_t  packet[4 + LAYER_LIGHTING_SYNC_CHUNK];
             uint16_t bytes_left = LAYER_LIGHTING_PROFILE_BYTES - profile_sync_offset;
@@ -258,6 +304,14 @@ void layer_lighting_task(void) {
         }
 
     }
+}
+
+void layer_lighting_housekeeping(void) {
+    if (!commit_requested) return;
+    BARRIER();
+    eeprom_update_block(&commit_copy, (void *)LAYER_LIGHTING_EEPROM_ADDR, sizeof(commit_copy));
+    BARRIER();
+    commit_requested = false;
 }
 
 bool layer_lighting_rgb_indicators(void) {
@@ -356,9 +410,12 @@ void layer_lighting_vial_command(uint8_t *data, uint8_t length) {
             response_reset(data, 0);
             break;
         }
-        case 7: /* commit */
+        case 7: /* commit, on this half and then the other */
             profile.checksum = profile_checksum(&profile);
             eeprom_update_block(&profile, (void *)LAYER_LIGHTING_EEPROM_ADDR, sizeof(profile));
+            saved_profile  = profile;
+            commit_pending = true;
+            commit_offset  = 0;
             response_reset(data, 0);
             break;
         case 8: /* reset */

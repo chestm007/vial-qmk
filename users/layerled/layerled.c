@@ -29,13 +29,14 @@ void matrix_scan_user(void) {
     layer_lighting_task();
 }
 
-#ifdef LAYERLED_SCREENS_ENABLE
 /* Unlike matrix_scan_user(), this also runs on the half without USB, which
- * has to apply settings and images received from the USB half. */
+ * has to store and apply what the USB half sends it. */
 void housekeeping_task_user(void) {
+    layer_lighting_housekeeping();
+#ifdef LAYERLED_SCREENS_ENABLE
     screens_task();
-}
 #endif
+}
 
 bool rgb_matrix_indicators_user(void) {
     return layer_lighting_rgb_indicators();
