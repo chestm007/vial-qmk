@@ -27,6 +27,9 @@
 
 void vial_init(void);
 void vial_handle_cmd(uint8_t *data, uint8_t length);
+/* Keyboard-specific extension point for vendor commands not defined by Vial.
+ * The full 32-byte Vial packet (including the 0xFE prefix) is supplied. */
+void vial_handle_custom_cmd_kb(uint8_t *data, uint8_t length);
 bool process_record_vial(uint16_t keycode, keyrecord_t *record);
 
 extern int vial_unlocked;
@@ -48,6 +51,7 @@ enum {
     vial_qmk_settings_set = 0x0B,
     vial_qmk_settings_reset = 0x0C,
     vial_dynamic_entry_op = 0x0D,  /* operate on tapdance, combos, etc */
+    vial_custom = 0x0E,
 };
 
 enum {

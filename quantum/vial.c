@@ -324,7 +324,15 @@ void vial_handle_cmd(uint8_t *msg, uint8_t length) {
 
             break;
         }
+        case vial_custom:
+            vial_handle_custom_cmd_kb(msg, length);
+            break;
     }
+}
+
+__attribute__((weak)) void vial_handle_custom_cmd_kb(uint8_t *data, uint8_t length) {
+    (void)data;
+    (void)length;
 }
 
 uint16_t g_vial_magic_keycode_override;
