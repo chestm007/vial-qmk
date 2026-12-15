@@ -52,3 +52,6 @@ effect in charge if it does not match. The layer count defaults to
 `DYNAMIC_KEYMAP_LAYER_COUNT`. The profile occupies the final 512 bytes of
 EEPROM, which `users/layerled/config.h` reserves by lowering
 `DYNAMIC_KEYMAP_EEPROM_MAX_ADDR`.
+
+Keymaps on boards with the Mechboards LCD can also set `LAYERLED_SCREENS = yes`
+in `rules.mk` for configurable screens; see [SCREENS_PROTOCOL.md](SCREENS_PROTOCOL.md).

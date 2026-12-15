@@ -19,3 +19,7 @@
  * info_config.h; cap at the level chosen in Vial instead. */
 #undef RGB_MATRIX_MAXIMUM_BRIGHTNESS
 #define RGB_MATRIX_MAXIMUM_BRIGHTNESS 30
+
+/* The screens module renders landscape rotations on a second surface that
+ * shares the stock display buffer. */
+#define SURFACE_NUM_DEVICES 2
